@@ -94,7 +94,17 @@
 #define EP7                   (7)
 
 #define STM32_ENDP_BIT(ep)    (1 << (ep))
-#define STM32_ENDP_ALLSET     0xff
+#define STM32_ENDP_ALLSET     0xffff
+#define STM32_EPNO_ALLSET     0xff
+
+/* Every endpoint register has an IN and an OUT half that share the endpoint
+ * number.  eplist[] keeps the OUT half (and the bidirectional EP0) at epno
+ * and the IN half at epno + STM32_NENDPOINTS.
+ */
+
+#define STM32_NEPLIST         (2 * STM32_NENDPOINTS)
+#define STM32_EPNDX(epno, in) (((in) && (epno) != EP0) ? \
+                               ((epno) + STM32_NENDPOINTS) : (epno))
 
 /* Packet sizes. We use a 64 byte max packet size for all endpoint types
  * Max packet size for USB 2.0 Full-Speed is 64 bytes. With 64-byte buffer
@@ -281,6 +291,7 @@ struct stm32_ep_s
   struct stm32_req_s    *head;          /* Request list for this endpoint */
   struct stm32_req_s    *tail;
   uint8_t                bufno;         /* Allocated buffer number */
+  uint8_t                eptype;        /* Transfer type given to allocep */
   uint8_t                stalled:1;     /* true: Endpoint is stalled */
   uint8_t                halted:1;      /* true: Endpoint feature halted */
   uint8_t                txbusy:1;      /* true: TX endpoint FIFO full */
@@ -307,7 +318,7 @@ struct stm32_usbdev_s
   uint8_t                rsmstate;      /* Resume state (see enum stm32_rsmstate_e) */
   uint8_t                nesofs;        /* ESOF counter (for resume support) */
   uint8_t                selfpowered:1; /* 1: Device is self powered */
-  uint8_t                epavail;       /* Bitset of available endpoints */
+  uint16_t               epavail;       /* Bitset of available eplist[] entries */
   uint16_t               bufavail;      /* Bitset of available buffers */
   uint16_t               rxstatus;      /* Saved during interrupt processing */
   uint16_t               txstatus;      /* "   " "    " "       " "        " */
@@ -336,7 +347,7 @@ struct stm32_usbdev_s
 
   /* The endpoint list */
 
-  struct stm32_ep_s      eplist[STM32_NENDPOINTS];
+  struct stm32_ep_s      eplist[STM32_NEPLIST];
 };
 
 /****************************************************************************
@@ -446,7 +457,8 @@ static int    stm32_interrupt(int irq, void *context, void *arg);
 /* Endpoint helpers *********************************************************/
 
 static inline struct stm32_ep_s *
-              stm32_epreserve(struct stm32_usbdev_s *priv, uint8_t epset);
+              stm32_epreserve(struct stm32_usbdev_s *priv, uint8_t epset,
+                              bool in, uint8_t eptype);
 static inline void
               stm32_epunreserve(struct stm32_usbdev_s *priv,
                 struct stm32_ep_s *privep);
@@ -1635,6 +1647,7 @@ static void stm32_epdone(struct stm32_usbdev_s *priv, uint8_t epno)
 
       stm32_clrepctrtx(epno);
       usbtrace(TRACE_INTDECODE(STM32_TRACEINTID_EPINDONE), epr);
+      privep = &priv->eplist[STM32_EPNDX(epno, true)];
 
       /* Handle write requests */
 
@@ -1911,7 +1924,8 @@ static void stm32_ep0setup(struct stm32_usbdev_s *priv)
             if (epno < STM32_NENDPOINTS && index.b[MSB] == 0 &&
                 value.w == USB_FEATURE_ENDPOINTHALT && len.w == 0)
               {
-                privep         = &priv->eplist[epno];
+                privep         = &priv->eplist[STM32_EPNDX(epno,
+                                       USB_ISEPIN(index.b[LSB]))];
                 privep->halted = 0;
                 stm32_epstall(&privep->ep, true);
               }
@@ -1960,7 +1974,8 @@ static void stm32_ep0setup(struct stm32_usbdev_s *priv)
             if (epno < STM32_NENDPOINTS && index.b[MSB] == 0 &&
                 value.w == USB_FEATURE_ENDPOINTHALT && len.w == 0)
               {
-                privep         = &priv->eplist[epno];
+                privep         = &priv->eplist[STM32_EPNDX(epno,
+                                       USB_ISEPIN(index.b[LSB]))];
                 privep->halted = 1;
                 stm32_epstall(&privep->ep, false);
               }
@@ -2654,34 +2669,41 @@ static void stm32_esofpoll(struct stm32_usbdev_s *priv)
  ****************************************************************************/
 
 static inline struct stm32_ep_s *
-stm32_epreserve(struct stm32_usbdev_s *priv, uint8_t epset)
+stm32_epreserve(struct stm32_usbdev_s *priv, uint8_t epset,
+                bool in, uint8_t eptype)
 {
   struct stm32_ep_s *privep = NULL;
   irqstate_t flags;
   int epndx = 0;
 
   flags = enter_critical_section();
-  epset &= priv->epavail;
-  if (epset)
+
+  /* Select the lowest endpoint number in the set whose half in this
+   * direction is free (skipping EP0).  Both halves share the type field of
+   * the endpoint register, so the other half must be free or of the same
+   * type.
+   */
+
+  for (epndx = 1; epndx < STM32_NENDPOINTS; epndx++)
     {
-      /* Select the lowest bit in the set of matching, available endpoints
-       * (skipping EP0)
-       */
+      uint16_t bit   = STM32_ENDP_BIT(STM32_EPNDX(epndx, in));
+      uint16_t other = STM32_ENDP_BIT(STM32_EPNDX(epndx, !in));
 
-      for (epndx = 1; epndx < STM32_NENDPOINTS; epndx++)
+      if ((epset & STM32_ENDP_BIT(epndx)) != 0 &&
+          (priv->epavail & bit) != 0 &&
+          ((priv->epavail & other) != 0 ||
+           priv->eplist[STM32_EPNDX(epndx, !in)].eptype == eptype))
         {
-          uint8_t bit = STM32_ENDP_BIT(epndx);
-          if ((epset & bit) != 0)
-            {
-              /* Mark the endpoint no longer available */
+          /* Mark the endpoint half no longer available */
 
-              priv->epavail &= ~bit;
+          priv->epavail &= ~bit;
 
-              /* And return the pointer to the standard endpoint structure */
+          /* And return the pointer to the standard endpoint structure */
 
-              privep = &priv->eplist[epndx];
-              break;
-            }
+          privep           = &priv->eplist[STM32_EPNDX(epndx, in)];
+          privep->eptype   = eptype;
+          privep->ep.eplog = in ? USB_EPIN(epndx) : USB_EPOUT(epndx);
+          break;
         }
     }
 
@@ -2697,7 +2719,8 @@ static inline void
 stm32_epunreserve(struct stm32_usbdev_s *priv, struct stm32_ep_s *privep)
 {
   irqstate_t flags = enter_critical_section();
-  priv->epavail   |= STM32_ENDP_BIT(USB_EPNO(privep->ep.eplog));
+  priv->epavail   |= STM32_ENDP_BIT(STM32_EPNDX(USB_EPNO(privep->ep.eplog),
+                                    USB_ISEPIN(privep->ep.eplog)));
   leave_critical_section(flags);
 }
 
@@ -2708,7 +2731,12 @@ stm32_epunreserve(struct stm32_usbdev_s *priv, struct stm32_ep_s *privep)
 static inline bool
 stm32_epreserved(struct stm32_usbdev_s *priv, int epno)
 {
-  return ((priv->epavail & STM32_ENDP_BIT(epno)) == 0);
+  uint16_t bits = STM32_ENDP_BIT(STM32_EPNDX(epno, false)) |
+                  STM32_ENDP_BIT(STM32_EPNDX(epno, true));
+
+  /* Reserved if either half of the endpoint register is in use */
+
+  return ((priv->epavail & bits) != bits);
 }
 
 /****************************************************************************
@@ -2837,11 +2865,15 @@ static int stm32_epconfigure(struct usbdev_ep_s *ep,
 
       ep->eplog = USB_EPIN(epno);
 
-      /* Set up TX; disable RX */
+      /* Set up TX; disable RX unless the OUT half is in use */
 
       stm32_seteptxaddr(epno, pma);
       stm32_seteptxstatus(epno, USB_EPR_STATTX_NAK);
-      stm32_seteprxstatus(epno, USB_EPR_STATRX_DIS);
+      if ((privep->dev->epavail &
+           STM32_ENDP_BIT(STM32_EPNDX(epno, false))) != 0)
+        {
+          stm32_seteprxstatus(epno, USB_EPR_STATRX_DIS);
+        }
     }
   else
     {
@@ -2849,12 +2881,16 @@ static int stm32_epconfigure(struct usbdev_ep_s *ep,
 
       ep->eplog = USB_EPOUT(epno);
 
-      /* Set up RX; disable TX */
+      /* Set up RX; disable TX unless the IN half is in use */
 
       stm32_seteprxaddr(epno, pma);
       stm32_seteprxcount(epno, maxpacket);
       stm32_seteprxstatus(epno, USB_EPR_STATRX_VALID);
-      stm32_seteptxstatus(epno, USB_EPR_STATTX_DIS);
+      if ((privep->dev->epavail &
+           STM32_ENDP_BIT(STM32_EPNDX(epno, true))) != 0)
+        {
+          stm32_seteptxstatus(epno, USB_EPR_STATTX_DIS);
+        }
     }
 
   stm32_dumpep(epno);
@@ -2888,11 +2924,17 @@ static int stm32_epdisable(struct usbdev_ep_s *ep)
   flags = enter_critical_section();
   stm32_cancelrequests(privep);
 
-  /* Disable TX; disable RX */
+  /* Disable only this half; the other one may belong to another class */
 
-  stm32_seteprxcount(epno, 0);
-  stm32_seteprxstatus(epno, USB_EPR_STATRX_DIS);
-  stm32_seteptxstatus(epno, USB_EPR_STATTX_DIS);
+  if (USB_ISEPIN(ep->eplog))
+    {
+      stm32_seteptxstatus(epno, USB_EPR_STATTX_DIS);
+    }
+  else
+    {
+      stm32_seteprxcount(epno, 0);
+      stm32_seteprxstatus(epno, USB_EPR_STATRX_DIS);
+    }
 
   leave_critical_section(flags);
   return OK;
@@ -3242,7 +3284,7 @@ static struct usbdev_ep_s *stm32_allocep(struct usbdev_s *dev, uint8_t epno,
 {
   struct stm32_usbdev_s *priv = (struct stm32_usbdev_s *)dev;
   struct stm32_ep_s *privep = NULL;
-  uint8_t epset = STM32_ENDP_ALLSET;
+  uint8_t epset = STM32_EPNO_ALLSET;
   int bufno;
 
   usbtrace(TRACE_DEVALLOCEP, (uint16_t)epno);
@@ -3286,7 +3328,7 @@ static struct usbdev_ep_s *stm32_allocep(struct usbdev_s *dev, uint8_t epno,
 
   /* Check if the selected endpoint number is available */
 
-  privep = stm32_epreserve(priv, epset);
+  privep = stm32_epreserve(priv, epset, in, eptype);
   if (!privep)
     {
       usbtrace(TRACE_DEVERROR(STM32_TRACEERR_EPRESERVE), (uint16_t)epset);
@@ -3519,7 +3561,7 @@ static void stm32_reset(struct stm32_usbdev_s *priv)
 
   /* Reset endpoints */
 
-  for (epno = 0; epno < STM32_NENDPOINTS; epno++)
+  for (epno = 0; epno < STM32_NEPLIST; epno++)
     {
       struct stm32_ep_s *privep = &priv->eplist[epno];
 
@@ -3629,22 +3671,25 @@ static void stm32_hwsetup(struct stm32_usbdev_s *priv)
   memset(priv, 0, sizeof(struct stm32_usbdev_s));
   priv->usbdev.ops   = &g_devops;
   priv->usbdev.ep0   = &priv->eplist[EP0].ep;
-  priv->epavail      = STM32_ENDP_ALLSET & ~STM32_ENDP_BIT(EP0);
+  priv->epavail      = STM32_ENDP_ALLSET & ~(STM32_ENDP_BIT(EP0) |
+                       STM32_ENDP_BIT(EP0 + STM32_NENDPOINTS));
   priv->bufavail     = STM32_BUFFER_ALLSET & ~STM32_BUFFER_EP0;
 
   /* Initialize the endpoint list */
 
-  for (epno = 0; epno < STM32_NENDPOINTS; epno++)
+  for (epno = 0; epno < STM32_NEPLIST; epno++)
     {
       /* Set endpoint operations, reference to driver structure (not
        * really necessary because there is only one controller), and
-       * the (physical) endpoint number which is just the index to the
-       * endpoint.
+       * the (physical) endpoint number which is the index to the
+       * endpoint register, with the direction of the half.
        */
 
       priv->eplist[epno].ep.ops    = &g_epops;
       priv->eplist[epno].dev       = priv;
-      priv->eplist[epno].ep.eplog  = epno;
+      priv->eplist[epno].ep.eplog  = (epno < STM32_NENDPOINTS) ?
+                                     USB_EPOUT(epno) :
+                                     USB_EPIN(epno - STM32_NENDPOINTS);
 
       /* We will use a fixed maxpacket size for all endpoints (perhaps
        * ISOC endpoints could have larger maxpacket???).  A smaller
